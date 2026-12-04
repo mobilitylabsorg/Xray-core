@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	stdErrors "errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -34,6 +36,59 @@ type DoHNameServer struct {
 	httpClient      *http.Client
 	dohURL          string
 	clientIP        net.IP
+
+	// The connections the client holds open, closed after a query that
+	// timed out: see dropConns.
+	connsMu sync.Mutex
+	conns   map[*trackedConn]struct{}
+}
+
+// trackedConn is a connection of the client's that leaves the set when it
+// closes.
+type trackedConn struct {
+	net.Conn
+	owner *DoHNameServer
+	once  sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(func() {
+		c.owner.connsMu.Lock()
+		delete(c.owner.conns, c)
+		c.owner.connsMu.Unlock()
+	})
+	return c.Conn.Close()
+}
+
+func (s *DoHNameServer) track(conn net.Conn) net.Conn {
+	tracked := &trackedConn{Conn: conn, owner: s}
+	s.connsMu.Lock()
+	s.conns[tracked] = struct{}{}
+	s.connsMu.Unlock()
+	return tracked
+}
+
+// dropConns closes every connection of the client. The HTTP/2 client sends
+// all queries over one connection and learns that it is dead only from its
+// own ping: no frame for ReadIdleTimeout, then no answer to the ping. A
+// connection that dies silently (a NAT or a middlebox forgets it, nothing
+// sends a RST) so takes every query down with it for up to a minute, each
+// one waiting out its deadline. A query that times out closes the
+// connections instead, and the next one dials afresh.
+func (s *DoHNameServer) dropConns() {
+	s.connsMu.Lock()
+	conns := make([]*trackedConn, 0, len(s.conns))
+	for conn := range s.conns {
+		conns = append(conns, conn)
+	}
+	s.connsMu.Unlock()
+	if len(conns) == 0 {
+		return
+	}
+	errors.LogInfo(context.Background(), s.Name(), " timed out, closing its ", len(conns), " connection(s)")
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
 // NewDoHNameServer creates DOH/DOHL client object for remote/local resolving.
@@ -48,6 +103,7 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 		cacheController: NewCacheController(mode+"//"+url.Host, disableCache, serveStale, serveExpiredTTL),
 		dohURL:          url.String(),
 		clientIP:        clientIP,
+		conns:           make(map[*trackedConn]struct{}),
 	}
 	s.httpClient = &http.Client{
 		Transport: &http2.Transport{
@@ -101,10 +157,11 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 				if !h2c {
 					conn = utls.UClient(conn, &utls.Config{ServerName: url.Hostname()}, utls.HelloChrome_Auto)
 					if err := conn.(*utls.UConn).HandshakeContext(ctx); err != nil {
+						conn.Close()
 						return nil, err
 					}
 				}
-				return conn, nil
+				return s.track(conn), nil
 			},
 		},
 	}
@@ -239,6 +296,7 @@ func (s *DoHNameServer) dohHTTPSContext(ctx context.Context, b []byte) ([]byte, 
 
 	resp, err := hc.Do(req.WithContext(ctx))
 	if err != nil {
+		s.dropConnsIfTimedOut(ctx)
 		return nil, err
 	}
 
@@ -248,7 +306,20 @@ func (s *DoHNameServer) dohHTTPSContext(ctx context.Context, b []byte) ([]byte, 
 		return nil, fmt.Errorf("DOH server returned code %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	answer, err := io.ReadAll(resp.Body)
+	if err != nil {
+		s.dropConnsIfTimedOut(ctx)
+	}
+	return answer, err
+}
+
+// dropConnsIfTimedOut closes the client's connections after a query that ran
+// out of time; not after one its caller gave up on, which says nothing about
+// the connection.
+func (s *DoHNameServer) dropConnsIfTimedOut(ctx context.Context) {
+	if stdErrors.Is(ctx.Err(), context.DeadlineExceeded) {
+		s.dropConns()
+	}
 }
 
 // QueryIP implements Server.

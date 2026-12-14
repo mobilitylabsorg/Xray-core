@@ -2,7 +2,7 @@ module github.com/xtls/xray-core
 
 go 1.27
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require (
 	github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e

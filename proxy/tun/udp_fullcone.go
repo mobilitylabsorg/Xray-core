@@ -11,11 +11,24 @@ import (
 	"github.com/xtls/xray-core/common/net"
 )
 
+// udpKey is what a flow is known by: its source alone (FullCone), but DNS apart from everything else. A flow keeps
+// the outbound that its first packet was routed to until it is idle for minutes, and the system gives a closed
+// socket's port to another program long before that: a DNS query would follow the old flow past the DNS outbound (no
+// answer, or a public one for an internal name), and what comes after a query would end in the DNS outbound, unanswered.
+type udpKey struct {
+	src net.Destination
+	dns bool
+}
+
+func newUDPKey(src, dst net.Destination) udpKey {
+	return udpKey{src: src, dns: dst.Port == 53}
+}
+
 // sub-handler specifically for udp connections under main handler
 type udpConnectionHandler struct {
 	sync.RWMutex
 
-	udpConns map[net.Destination]*udpConn
+	udpConns map[udpKey]*udpConn
 
 	handleConnection func(conn net.Conn, dest net.Destination)
 	writePacket      func(data []byte, src net.Destination, dst net.Destination) error
@@ -23,7 +36,7 @@ type udpConnectionHandler struct {
 
 func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
 	handler := &udpConnectionHandler{
-		udpConns:         make(map[net.Destination]*udpConn),
+		udpConns:         make(map[udpKey]*udpConn),
 		handleConnection: handleConnection,
 		writePacket:      writePacket,
 	}
@@ -32,12 +45,13 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
 }
 
 // HandlePacket handles UDP packets coming from tun, to forward to the dispatcher
-// this custom handler support FullCone NAT of returning packets, binding connection only by the source addr:port
+// this custom handler support FullCone NAT of returning packets, binding connection only by the source addr:port (see udpKey)
 func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data *buf.Buffer) {
 	data.UDP = &dst
+	key := newUDPKey(src, dst)
 
 	u.RLock()
-	conn, found := u.udpConns[src]
+	conn, found := u.udpConns[key]
 	if found {
 		if !conn.queue.push(data) {
 			errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " original ", conn.dst.NetAddr(), " > queue full")
@@ -51,10 +65,10 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 	u.Lock()
 	defer u.Unlock()
 
-	conn, found = u.udpConns[src]
+	conn, found = u.udpConns[key]
 	if !found {
 		conn = &udpConn{handler: u, queue: newPacketQueue(udpQueueLimit), src: src, dst: dst}
-		u.udpConns[src] = conn
+		u.udpConns[key] = conn
 
 		go u.handleConnection(conn, dst)
 	}
@@ -69,8 +83,8 @@ func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destina
 func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	u.Lock()
 	// Close runs twice per flow; a newer conn may already own this src.
-	if u.udpConns[conn.src] == conn {
-		delete(u.udpConns, conn.src)
+	if key := newUDPKey(conn.src, conn.dst); u.udpConns[key] == conn {
+		delete(u.udpConns, key)
 		conn.queue.close()
 	}
 	u.Unlock()

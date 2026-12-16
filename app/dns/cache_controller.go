@@ -257,6 +257,15 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 		return
 	}
 
+	// A failure (SERVFAIL, REFUSED) is the server's passing trouble, not what
+	// the name is: whoever waits for this answer gets it, the next query asks
+	// again. Kept for DefaultTTL, one hiccup upstream took the name away for
+	// five minutes, past every cache the user can flush.
+	if rep.RCode != dnsmessage.RCodeSuccess && rep.RCode != dnsmessage.RCodeNameError {
+		errors.LogInfo(context.Background(), c.name, " got failure: ", req.domain, " ", req.reqType, " -> ", rep.RCode, ", rtt: ", rtt)
+		return
+	}
+
 	c.Lock()
 	lockWait := time.Since(req.start) - rtt
 
